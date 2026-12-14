@@ -1,7 +1,6 @@
 
 import os
 import logging
-import threading
 import requests
 import psycopg2
 
@@ -16,17 +15,28 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 
-PAYMENT_URL = os.getenv(
-    "PAYMENT_URL",
-    "https://nubank.com.br/cobrar/dwgc/6b1b9a0a-99c8-4b3e-a878-a2e3f17792a0"
-)
-
+PAYMENT_URL = os.getenv("PAYMENT_URL", "")
 STORAGE_CHANNEL_ID = int(
     os.getenv("STORAGE_CHANNEL_ID", "-1005703342961")
 )
 
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
+# Canal público: pode ser @username ou ID numérico.
+PUBLIC_CHANNEL_ID = os.getenv(
+    "PUBLIC_CHANNEL_ID",
+    "@GTA5MobileDownloads"
+)
 
+CHANNEL_URL = os.getenv(
+    "CHANNEL_URL",
+    "https://t.me/GTA5MobileDownloads"
+)
+
+BOT_USERNAME = os.getenv(
+    "BOT_USERNAME",
+    "VortexMobileBR_bot"
+)
+
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
 PRICE = "15,00"
 
 FILES = [
@@ -42,6 +52,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("vortex")
 
 API = f"https://api.telegram.org/bot{BOT_TOKEN}"
+
 
 # ==========================================
 # TELEGRAM
@@ -122,6 +133,48 @@ def init_database():
                 idx_orders_telegram_status
                 ON orders (telegram_id, status)
             """)
+
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS bot_settings (
+                    setting_key TEXT PRIMARY KEY,
+                    setting_value TEXT NOT NULL
+                )
+            """)
+
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_setting(key):
+    conn = db()
+
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT setting_value
+                FROM bot_settings
+                WHERE setting_key = %s
+            """, (key,))
+
+            row = cur.fetchone()
+            return row[0] if row else None
+    finally:
+        conn.close()
+
+
+def save_setting(key, value):
+    conn = db()
+
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO bot_settings
+                (setting_key, setting_value)
+                VALUES (%s, %s)
+                ON CONFLICT (setting_key)
+                DO UPDATE SET setting_value = EXCLUDED.setting_value
+            """, (key, str(value)))
 
         conn.commit()
     finally:
@@ -244,25 +297,175 @@ def user_orders(user_id):
 
 
 # ==========================================
+# VERIFICAÇÃO DE INSCRIÇÃO NO CANAL
+# ==========================================
+
+def is_channel_member(user_id):
+    result = telegram("getChatMember", {
+        "chat_id": PUBLIC_CHANNEL_ID,
+        "user_id": user_id
+    })
+
+    status = result.get("status")
+
+    if status in ("creator", "administrator", "member"):
+        return True
+
+    if status == "restricted":
+        return result.get("is_member", False)
+
+    return False
+
+
+def membership_message(chat_id):
+    keyboard = {
+        "inline_keyboard": [
+            [{
+                "text": "📢 ENTRAR NO CANAL",
+                "url": CHANNEL_URL
+            }],
+            [{
+                "text": "✅ JÁ ENTREI",
+                "callback_data": "check_join"
+            }]
+        ]
+    }
+
+    send_message(
+        chat_id,
+        "🔒 <b>ENTRE NO CANAL PARA CONTINUAR</b>\n\n"
+        "Para comprar o pacote VORTEX GAMES, "
+        "primeiro entre no nosso canal oficial.\n\n"
+        "Depois volte aqui e aperte <b>JÁ ENTREI</b>.",
+        keyboard
+    )
+
+
+def check_access(chat_id, user_id):
+    try:
+        if is_channel_member(user_id):
+            return True
+
+        membership_message(chat_id)
+        return False
+
+    except Exception:
+        logger.exception("Erro ao verificar inscrição no canal")
+
+        send_message(
+            chat_id,
+            "⚠️ Não consegui verificar sua inscrição agora. "
+            "Tente novamente em alguns instantes."
+        )
+        return False
+
+
+# ==========================================
+# MENSAGEM FIXA DO CANAL
+# ==========================================
+
+def welcome_text():
+    return (
+        "🎮 <b>BEM-VINDO À VORTEX GAMES!</b>\n\n"
+        "Aqui você encontra informações e novidades "
+        "sobre o GTA Mobile.\n\n"
+        "🚀 <b>CONHEÇA NOSSO PACOTE:</b>\n\n"
+        "📦 GTA Mobile Completo\n"
+        "📦 GTA Mobile Lite\n"
+        "📁 Arquivo extra\n"
+        "🎬 Vídeo de instalação\n\n"
+        "💰 <b>TUDO POR APENAS R$ 15,00!</b>\n\n"
+        "Para conhecer o pacote e realizar sua compra, "
+        "aperte o botão abaixo.\n\n"
+        "🔥 <b>VORTEX GAMES — SEU PACOTE GTA MOBILE!</b>"
+    )
+
+
+def welcome_keyboard():
+    return {
+        "inline_keyboard": [
+            [{
+                "text": "🛒 COMPRAR PACOTE",
+                "url": f"https://t.me/{BOT_USERNAME}?start=buy"
+            }]
+        ]
+    }
+
+
+def publish_welcome():
+    old_message_id = get_setting("welcome_message_id")
+
+    # Se já existe uma mensagem registrada, atualiza e fixa a mesma.
+    if old_message_id:
+        try:
+            telegram("editMessageText", {
+                "chat_id": PUBLIC_CHANNEL_ID,
+                "message_id": int(old_message_id),
+                "text": welcome_text(),
+                "parse_mode": "HTML",
+                "reply_markup": welcome_keyboard()
+            })
+
+            telegram("pinChatMessage", {
+                "chat_id": PUBLIC_CHANNEL_ID,
+                "message_id": int(old_message_id),
+                "disable_notification": True
+            })
+
+            return int(old_message_id)
+
+        except Exception:
+            logger.exception(
+                "Não foi possível atualizar a mensagem antiga. "
+                "Será criada uma nova."
+            )
+
+    message = send_message(
+        PUBLIC_CHANNEL_ID,
+        welcome_text(),
+        welcome_keyboard()
+    )
+
+    message_id = message["message_id"]
+
+    telegram("pinChatMessage", {
+        "chat_id": PUBLIC_CHANNEL_ID,
+        "message_id": message_id,
+        "disable_notification": True
+    })
+
+    save_setting("welcome_message_id", message_id)
+
+    return message_id
+
+
+# ==========================================
 # MENU
 # ==========================================
 
 def main_menu():
     return {
         "inline_keyboard": [
-            [{"text": "🎮 COMPRAR PACOTE",
-              "callback_data": "buy"}],
-            [{"text": "📦 CONTEÚDO DO PACOTE",
-              "callback_data": "details"}],
-            [{"text": "📋 MEUS PEDIDOS",
-              "callback_data": "orders"}],
-            [{"text": "💬 ATENDIMENTO",
-              "callback_data": "support"}],
-            [{"text": "📢 NOSSO CANAL",
-              "url": os.getenv(
-                  "CHANNEL_URL",
-                  "https://t.me/GTA5MobileDownloads"
-              )}]
+            [{
+                "text": "🎮 COMPRAR PACOTE",
+                "callback_data": "buy"
+            }],
+            [{
+                "text": "📦 CONTEÚDO DO PACOTE",
+                "callback_data": "details"
+            }],
+            [{
+                "text": "📋 MEUS PEDIDOS",
+                "callback_data": "orders"
+            }],
+            [{
+                "text": "💬 ATENDIMENTO",
+                "callback_data": "support"
+            }],
+            [{
+                "text": "📢 NOSSO CANAL",
+                "url": CHANNEL_URL
+            }]
         ]
     }
 
@@ -284,11 +487,8 @@ def start_user(chat_id):
 # COMPRA
 # ==========================================
 
-def new_purchase(chat_id, user):
-    order_id = create_order(
-        user.id,
-        user.username or ""
-    )
+def new_purchase(chat_id, user_id, username):
+    order_id = create_order(user_id, username or "")
 
     keyboard = {
         "inline_keyboard": [
@@ -406,19 +606,26 @@ def handle_admin(callback, action, order_id):
 
     if action == "approve":
         if order["status"] != "review":
-            answer_callback(callback_id, "Pedido não está em revisão.")
+            answer_callback(
+                callback_id,
+                "Pedido não está em revisão."
+            )
             return
 
         if not change_status(order_id, "review", "delivering"):
             answer_callback(callback_id, "Pedido já processado.")
             return
 
-        answer_callback(callback_id, "Aprovando entrega...")
+        answer_callback(callback_id, "Iniciando entrega...")
 
         try:
             deliver_files(order["telegram_id"], order_id)
 
-            change_status(order_id, "delivering", "delivered")
+            change_status(
+                order_id,
+                "delivering",
+                "delivered"
+            )
 
             send_message(
                 ADMIN_ID,
@@ -426,14 +633,18 @@ def handle_admin(callback, action, order_id):
             )
 
         except Exception:
-            logger.exception("Falha na entrega do pedido %s", order_id)
+            logger.exception(
+                "Falha na entrega do pedido %s",
+                order_id
+            )
 
-            change_status(order_id, "delivering", "review")
-
+            # Não volta automaticamente para revisão:
+            # isso poderia duplicar arquivos já enviados.
             send_message(
                 ADMIN_ID,
-                f"⚠️ Erro na entrega do pedido #{order_id}. "
-                "O pedido voltou para revisão. Verifique os logs."
+                f"⚠️ Falha durante a entrega do pedido #{order_id}. "
+                "Confira os logs e os arquivos enviados antes "
+                "de tentar qualquer reenvio."
             )
 
     elif action == "reject":
@@ -453,64 +664,99 @@ def handle_admin(callback, action, order_id):
 # ==========================================
 
 def process_update(update):
-    if "message" in update:
-        message = update["message"]
-        chat_id = message["chat"]["id"]
-        user = message["from"]
-        text = message.get("text", "")
+    if "message" not in update:
+        return
 
-        if text == "/start":
-            start_user(chat_id)
-            return
+    message = update["message"]
+    chat_id = message["chat"]["id"]
+    user = message.get("from", {})
+    user_id = user.get("id")
+    text = message.get("text", "")
 
-        if text == "/me":
+    if not user_id:
+        return
+
+    if text.startswith("/start"):
+        start_user(chat_id)
+        return
+
+    if text == "/me":
+        send_message(
+            chat_id,
+            f"Seu ID é <code>{user_id}</code>"
+        )
+        return
+
+    if text == "/admin":
+        if user_id == ADMIN_ID:
             send_message(
                 chat_id,
-                f"Seu ID é <code>{user['id']}</code>"
+                "🔐 Painel administrativo ativo.\n\n"
+                "Use /publicar_boas_vindas para publicar "
+                "ou atualizar a mensagem fixa do canal."
+            )
+        else:
+            send_message(chat_id, "Acesso não autorizado.")
+        return
+
+    if text == "/publicar_boas_vindas":
+        if user_id != ADMIN_ID:
+            send_message(chat_id, "Acesso não autorizado.")
+            return
+
+        try:
+            message_id = publish_welcome()
+
+            send_message(
+                chat_id,
+                "✅ Mensagem de boas-vindas publicada e fixada "
+                "no canal!\n\n"
+                f"ID da mensagem: {message_id}"
+            )
+        except Exception:
+            logger.exception("Erro ao publicar boas-vindas")
+
+            send_message(
+                chat_id,
+                "❌ Não consegui publicar a mensagem. "
+                "Confira se o bot é administrador do canal "
+                "e tem permissão para publicar e fixar mensagens."
+            )
+        return
+
+    if "photo" in message:
+        order = get_pending_order(user_id)
+
+        if not order:
+            send_message(
+                chat_id,
+                "Não encontrei pedido aguardando comprovante."
             )
             return
 
-        if text == "/admin":
-            if user["id"] == ADMIN_ID:
-                send_message(
-                    chat_id,
-                    "🔐 Painel administrativo ativo."
-                )
-            else:
-                send_message(chat_id, "Acesso não autorizado.")
-            return
+        file_id = message["photo"][-1]["file_id"]
 
-        if "photo" in message:
-            order = get_pending_order(user["id"])
+        if set_proof(order["id"], user_id, file_id):
+            order["status"] = "review"
+            notify_admin(order, file_id)
 
-            if not order:
-                send_message(
-                    chat_id,
-                    "Não encontrei pedido aguardando comprovante."
-                )
-                return
-
-            file_id = message["photo"][-1]["file_id"]
-
-            if set_proof(order["id"], user["id"], file_id):
-                order["status"] = "review"
-
-                notify_admin(order, file_id)
-
-                send_message(
-                    chat_id,
-                    "📨 Comprovante enviado para análise!\n\n"
-                    "Aguarde a conferência do administrador."
-                )
-            else:
-                send_message(chat_id, "Não foi possível registrar o comprovante.")
-            return
-
-        if text and text.startswith("/"):
             send_message(
                 chat_id,
-                "Use /start para abrir o menu."
+                "📨 Comprovante enviado para análise!\n\n"
+                "Aguarde a conferência do administrador."
             )
+        else:
+            send_message(
+                chat_id,
+                "Não foi possível registrar o comprovante."
+            )
+        return
+
+    if text and text.startswith("/"):
+        send_message(
+            chat_id,
+            "Use /start para abrir o menu."
+        )
 
 
 # ==========================================
@@ -521,191 +767,30 @@ def process_callback(callback):
     data = callback.get("data", "")
     chat_id = callback["message"]["chat"]["id"]
     user = callback["from"]
+    user_id = user["id"]
 
     if data == "buy":
         answer_callback(callback["id"])
 
-        class TelegramUser:
-            id = user["id"]
-            username = user.get("username")
-
-        new_purchase(chat_id, TelegramUser)
-        return
-
-    if data == "details":
-        answer_callback(callback["id"])
-
-        send_message(
-            chat_id,
-            "📦 <b>PACOTE VORTEX GAMES</b>\n\n"
-            "1. GTA Mobile Completo\n"
-            "2. GTA Mobile Lite\n"
-            "3. Arquivo extra\n"
-            "4. Vídeo de instalação\n\n"
-            "💰 Valor total: R$ 15,00",
-            main_menu()
-        )
-        return
-
-    if data == "orders":
-        answer_callback(callback["id"])
-
-        orders = user_orders(user["id"])
-
-        if not orders:
-            send_message(chat_id, "Você ainda não tem pedidos.")
+        if not check_access(chat_id, user_id):
             return
 
-        lines = ["📋 <b>SEUS PEDIDOS</b>\n"]
-
-        for order in orders:
-            lines.append(
-                f"Pedido #{order['id']} — {order['status']}"
-            )
-
-        send_message(chat_id, "\n".join(lines), main_menu())
-        return
-
-    if data == "support":
-        answer_callback(callback["id"])
-
-        send_message(
+        new_purchase(
             chat_id,
-            "💬 Para atendimento, entre em contato "
-            "com o administrador da VORTEX GAMES."
+            user_id,
+            user.get("username")
         )
         return
 
-    if data.startswith("paid:"):
-        answer_callback(callback["id"])
-
+    if data == "check_join":
         try:
-            order_id = int(data.split(":")[1])
-        except (ValueError, IndexError):
-            send_message(chat_id, "Pedido inválido.")
-            return
-
-        order = get_order(order_id)
-
-        if not order or order["telegram_id"] != user["id"]:
-            send_message(chat_id, "Pedido não encontrado.")
-            return
-
-        if order["status"] != "pending":
-            send_message(chat_id, "Este pedido já foi processado.")
-            return
-
-        send_message(
-            chat_id,
-            f"📸 Envie agora uma foto do comprovante "
-            f"do pedido #{order_id}."
-        )
-        return
-
-    if data.startswith("approve:") or data.startswith("reject:"):
-        action, raw_id = data.split(":", 1)
-
-        try:
-            order_id = int(raw_id)
-        except ValueError:
-            answer_callback(callback["id"], "Pedido inválido.")
-            return
-
-        handle_admin(callback, action, order_id)
-        return
-
-    answer_callback(callback["id"], "Opção desconhecida.")
-
-
-# ==========================================
-# WEBHOOK TELEGRAM
-# ==========================================
-
-@app.route("/", methods=["GET"])
-def home():
-    return jsonify({
-        "status": "online",
-        "bot": "VORTEX GAMES",
-        "version": "2.0"
-    })
-
-
-@app.route("/health", methods=["GET"])
-def health():
-    try:
-        conn = db()
-        conn.close()
-
-        return jsonify({
-            "status": "healthy",
-            "database": "connected"
-        })
-    except Exception:
-        logger.exception("Erro no banco")
-        return jsonify({
-            "status": "error",
-            "database": "disconnected"
-        }), 500
-
-
-@app.route("/webhook", methods=["POST"])
-def webhook():
-    if WEBHOOK_SECRET:
-        received = request.headers.get(
-            "X-Telegram-Bot-Api-Secret-Token", ""
-        )
-
-        if received != WEBHOOK_SECRET:
-            return jsonify({"ok": False}), 403
-
-    update = request.get_json(silent=True) or {}
-
-    try:
-        if "callback_query" in update:
-            process_callback(update["callback_query"])
-        elif "message" in update:
-            process_update(update)
-
-    except Exception:
-        logger.exception("Erro ao processar atualização")
-
-    return jsonify({"ok": True})
-
-
-# ==========================================
-# INICIALIZAÇÃO
-# ==========================================
-
-try:
-    if BOT_TOKEN and DATABASE_URL:
-        init_database()
-        logger.info("Banco de dados inicializado.")
-
-        render_url = os.getenv("RENDER_EXTERNAL_URL", "")
-
-        if render_url:
-            webhook_data = {
-                "url": render_url.rstrip("/") + "/webhook"
-            }
-
-            if WEBHOOK_SECRET:
-                webhook_data["secret_token"] = WEBHOOK_SECRET
-
-            telegram("setWebhook", webhook_data)
-            logger.info("Webhook configurado.")
-
-    else:
-        logger.warning(
-            "Configure BOT_TOKEN e DATABASE_URL no Render."
-        )
-
-except Exception:
-    logger.exception("Erro na inicialização")
-
-
-if __name__ == "__main__":
-    app.run(
-        host="0.0.0.0",
-        port=int(os.getenv("PORT", "10000"))
-            )
-    
+            if is_channel_member(user_id):
+                answer_callback(
+                    callback["id"],
+                    "Inscrição confirmada!"
+                )
+                start_user(chat_id)
+            else:
+                answer_callback(
+                    callback["id"],
+                    "Você

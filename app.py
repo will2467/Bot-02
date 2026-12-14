@@ -16,11 +16,12 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 
 PAYMENT_URL = os.getenv("PAYMENT_URL", "")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
+
 STORAGE_CHANNEL_ID = int(
     os.getenv("STORAGE_CHANNEL_ID", "-1005703342961")
 )
 
-# Canal público: pode ser @username ou ID numérico.
 PUBLIC_CHANNEL_ID = os.getenv(
     "PUBLIC_CHANNEL_ID",
     "@GTA5MobileDownloads"
@@ -34,9 +35,10 @@ CHANNEL_URL = os.getenv(
 BOT_USERNAME = os.getenv(
     "BOT_USERNAME",
     "VortexMobileBR_bot"
-)
+).lstrip("@")
 
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "").lstrip("@")
+
 PRICE = "15,00"
 
 FILES = [
@@ -147,6 +149,7 @@ def init_database():
 
 
 def get_setting(key):
+    init_database()
     conn = db()
 
     try:
@@ -164,6 +167,7 @@ def get_setting(key):
 
 
 def save_setting(key, value):
+    init_database()
     conn = db()
 
     try:
@@ -186,6 +190,7 @@ def save_setting(key, value):
 # ==========================================
 
 def create_order(user_id, username):
+    init_database()
     conn = db()
 
     try:
@@ -195,7 +200,7 @@ def create_order(user_id, username):
                 (telegram_id, username, status)
                 VALUES (%s, %s, 'pending')
                 RETURNING id
-            """, (user_id, username))
+            """, (user_id, username or ""))
 
             order_id = cur.fetchone()[0]
 
@@ -206,6 +211,7 @@ def create_order(user_id, username):
 
 
 def get_order(order_id):
+    init_database()
     conn = db()
 
     try:
@@ -220,6 +226,7 @@ def get_order(order_id):
 
 
 def set_proof(order_id, user_id, file_id):
+    init_database()
     conn = db()
 
     try:
@@ -242,6 +249,7 @@ def set_proof(order_id, user_id, file_id):
 
 
 def get_pending_order(user_id):
+    init_database()
     conn = db()
 
     try:
@@ -260,6 +268,7 @@ def get_pending_order(user_id):
 
 
 def change_status(order_id, old_status, new_status):
+    init_database()
     conn = db()
 
     try:
@@ -279,6 +288,7 @@ def change_status(order_id, old_status, new_status):
 
 
 def user_orders(user_id):
+    init_database()
     conn = db()
 
     try:
@@ -395,7 +405,6 @@ def welcome_keyboard():
 def publish_welcome():
     old_message_id = get_setting("welcome_message_id")
 
-    # Se já existe uma mensagem registrada, atualiza e fixa a mesma.
     if old_message_id:
         try:
             telegram("editMessageText", {
@@ -488,6 +497,13 @@ def start_user(chat_id):
 # ==========================================
 
 def new_purchase(chat_id, user_id, username):
+    if not PAYMENT_URL:
+        send_message(
+            chat_id,
+            "⚠️ O link de pagamento ainda não está configurado."
+        )
+        return
+
     order_id = create_order(user_id, username or "")
 
     keyboard = {
@@ -538,7 +554,7 @@ def notify_admin(order, file_id):
         "chat_id": ADMIN_ID,
         "photo": file_id,
         "caption": (
-            f"🔔 <b>COMPROVANTE RECEBIDO</b>\n\n"
+            "🔔 <b>COMPROVANTE RECEBIDO</b>\n\n"
             f"Pedido: #{order['id']}\n"
             f"Cliente: @{username}\n"
             f"ID: <code>{order['telegram_id']}</code>\n"
@@ -551,7 +567,7 @@ def notify_admin(order, file_id):
 
 
 # ==========================================
-# ENTREGA
+# ENTREGA DOS ARQUIVOS
 # ==========================================
 
 def deliver_files(user_id, order_id):
@@ -638,8 +654,6 @@ def handle_admin(callback, action, order_id):
                 order_id
             )
 
-            # Não volta automaticamente para revisão:
-            # isso poderia duplicar arquivos já enviados.
             send_message(
                 ADMIN_ID,
                 f"⚠️ Falha durante a entrega do pedido #{order_id}. "
@@ -677,6 +691,17 @@ def process_update(update):
         return
 
     if text.startswith("/start"):
+        parts = text.split(maxsplit=1)
+
+        if len(parts) > 1 and parts[1] == "buy":
+            if check_access(chat_id, user_id):
+                new_purchase(
+                    chat_id,
+                    user_id,
+                    user.get("username")
+                )
+            return
+
         start_user(chat_id)
         return
 
@@ -719,8 +744,7 @@ def process_update(update):
             send_message(
                 chat_id,
                 "❌ Não consegui publicar a mensagem. "
-                "Confira se o bot é administrador do canal "
-                "e tem permissão para publicar e fixar mensagens."
+                "Confira os logs do Render."
             )
         return
 
@@ -738,7 +762,17 @@ def process_update(update):
 
         if set_proof(order["id"], user_id, file_id):
             order["status"] = "review"
-            notify_admin(order, file_id)
+
+            try:
+                notify_admin(order, file_id)
+            except Exception:
+                logger.exception("Não foi possível notificar o administrador")
+                send_message(
+                    chat_id,
+                    "⚠️ O comprovante foi registrado, mas não consegui "
+                    "avisar o administrador. Tente novamente mais tarde."
+                )
+                return
 
             send_message(
                 chat_id,
@@ -760,37 +794,7 @@ def process_update(update):
 
 
 # ==========================================
-# CALLBACKS
+# CALLBACKS DOS BOTÕES
 # ==========================================
 
-def process_callback(callback):
-    data = callback.get("data", "")
-    chat_id = callback["message"]["chat"]["id"]
-    user = callback["from"]
-    user_id = user["id"]
 
-    if data == "buy":
-        answer_callback(callback["id"])
-
-        if not check_access(chat_id, user_id):
-            return
-
-        new_purchase(
-            chat_id,
-            user_id,
-            user.get("username")
-        )
-        return
-
-    if data == "check_join":
-        try:
-            if is_channel_member(user_id):
-                answer_callback(
-                    callback["id"],
-                    "Inscrição confirmada!"
-                )
-                start_user(chat_id)
-            else:
-                answer_callback(
-                    callback["id"],
-                    "Você

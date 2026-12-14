@@ -1,5 +1,5 @@
 
 Flask
-gunicorn
 requests
 psycopg2-binary
+gunicorn

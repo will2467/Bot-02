@@ -42,6 +42,7 @@ ITEMS = [
     ("GTA Mobile Lite", "GTA_LITE_MESSAGE_ID", "8"),
     ("Arquivo extra", "EXTRA_FILE_MESSAGE_ID", "9"),
     ("Vídeo de instalação", "INSTALL_VIDEO_MESSAGE_ID", "10"),
+    ("Mensagem com os links das versões", "DOWNLOAD_LINKS_MESSAGE_ID", "11"),
 ]
 
 API = f"https://api.telegram.org/bot{TOKEN}"
@@ -404,7 +405,8 @@ def purchase(chat, user):
         "1. GTA Mobile Completo\n"
         "2. GTA Mobile Lite\n"
         "3. Arquivo extra\n"
-        "4. Vídeo de instalação\n\n"
+        "4. Vídeo de instalação\n"
+        "5. Mensagem com os links das versões 64 GB, Lite e Super Lite\n\n"
         "💰 VALOR ÚNICO: R$ 15,00\n"
         f"📄 Pedido: #{order_id}\n\n"
         "Pague pelo Nubank e envie o comprovante "
@@ -570,7 +572,7 @@ def approve(order_id, admin_chat):
     send(
         order["chat_id"],
         f"✅ Pagamento confirmado! Pedido #{order_id} aprovado.\n"
-        "Os quatro itens foram enviados.",
+        "Os arquivos e os links de download foram enviados.",
         menu()
     )
 
@@ -883,12 +885,12 @@ def webhook():
         elif "callback_query" in update:
             process_callback(update["callback_query"])
 
+        
         return jsonify({
             "ok": True
         })
 
     except Exception:
-
         log.exception("Erro no webhook")
 
         return jsonify({
@@ -897,8 +899,8 @@ def webhook():
 
 
 if __name__ == "__main__":
-
     app.run(
         host="0.0.0.0",
         port=int(os.getenv("PORT", "10000"))
     )
+    
